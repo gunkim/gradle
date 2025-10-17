@@ -38,6 +38,7 @@ import org.gradle.internal.Cast;
 import org.gradle.internal.SystemProperties;
 import org.gradle.internal.file.FileMetadataAccessor;
 import org.gradle.internal.jvm.Jvm;
+import org.gradle.internal.nativeintegration.EnvironmentModificationResult;
 import org.gradle.internal.nativeintegration.NativeCapabilities;
 import org.gradle.internal.nativeintegration.ProcessEnvironment;
 import org.gradle.internal.nativeintegration.console.ConsoleDetector;
@@ -305,8 +306,10 @@ public class NativeServices implements ServiceRegistrationProvider {
         Native nativeIntegration = null;
         File nativeBaseDir = getNativeServicesDir(userHomeDir).getAbsoluteFile();
         if (useNativeIntegrations) {
+            LOGGER.debug("Attempting to initialize native-platform in: {}", nativeBaseDir);
             try {
                 nativeIntegration = Native.init(nativeBaseDir);
+                LOGGER.info("Initialized native services in: {}", nativeBaseDir);
             } catch (NativeIntegrationUnavailableException ex) {
                 LOGGER.debug("Native-platform is not available.", ex);
                 useNativeIntegrations = false;
@@ -323,8 +326,8 @@ public class NativeServices implements ServiceRegistrationProvider {
                     throw ex;
                 }
             }
-            LOGGER.info("Initialized native services in: {}", nativeBaseDir);
         }
+        LOGGER.debug("Native integrations enabled: {}", useNativeIntegrations);
         this.useNativeIntegrations = useNativeIntegrations;
         this.nativeIntegration = nativeIntegration;
 
@@ -407,10 +410,51 @@ public class NativeServices implements ServiceRegistrationProvider {
         if (useNativeIntegrations) {
             try {
                 net.rubygrapefruit.platform.Process process = nativeIntegration.get(Process.class);
-                return new NativePlatformBackedProcessEnvironment(process);
+                ProcessEnvironment nativeEnv = new NativePlatformBackedProcessEnvironment(process);
+
+                // Test if native environment modification actually works
+                // On Windows ARM, native-platform may not support setenv
+                if (operatingSystem.isWindows()) {
+                    try {
+                        // Try to set a test variable to verify it works
+                        String testKey = "_GRADLE_NATIVE_TEST_" + System.currentTimeMillis();
+                        LOGGER.debug("Testing native-platform setenv capability with key: {}", testKey);
+                        EnvironmentModificationResult result = nativeEnv.maybeSetEnvironmentVariable(testKey, "test");
+                        LOGGER.debug("Native-platform setenv result: {}", result);
+
+                        if (result == null || !result.isSuccess()) {
+                            LOGGER.debug("Native-platform process environment does not support setenv on this platform. Falling back to reflection.");
+                            throw new NativeIntegrationUnavailableException("setenv not supported");
+                        }
+
+                        // Verify the variable was actually set
+                        String actualValue = System.getenv(testKey);
+                        LOGGER.debug("Verification: env var {} = {}", testKey, actualValue);
+
+                        if (!"test".equals(actualValue)) {
+                            LOGGER.debug("Native-platform setenv did not actually modify environment (expected 'test', got '{}'). Falling back to reflection.", actualValue);
+                            throw new NativeIntegrationUnavailableException("setenv verification failed");
+                        }
+
+                        // Clean up test variable
+                        nativeEnv.maybeRemoveEnvironmentVariable(testKey);
+                        LOGGER.debug("Native-platform process environment validation succeeded");
+                    } catch (Exception ex) {
+                        LOGGER.debug("Native-platform process environment failed validation: {}. Falling back to reflection.", ex.getMessage());
+                        throw new NativeIntegrationUnavailableException("setenv validation failed", ex);
+                    }
+                }
+
+                return nativeEnv;
             } catch (NativeIntegrationUnavailableException ex) {
                 LOGGER.debug("Native-platform process integration is not available. Continuing with fallback.");
             }
+        }
+
+        // On Windows, use reflection-based environment modification as a fallback
+        if (operatingSystem.isWindows()) {
+            LOGGER.debug("Using Windows reflection-based process environment");
+            return new org.gradle.internal.nativeintegration.processenvironment.WindowsReflectiveProcessEnvironment();
         }
 
         return new UnsupportedEnvironment();
